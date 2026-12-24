@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Claude chat stack for long tasks, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Cursor-like Claude chat agent, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
 
 Upcoming asks:
 
@@ -186,138 +186,120 @@ Open mapping questions:
 7. Who should receive the daily email, and is that email still required after 领星 is updated?
 8. Where should OMS and ERP secrets live, given that this repository is public?
 
-## Architecture: Claude chat and long tasks
+## Architecture: Cursor-like Claude chat
 
 ### Purpose
 
-A private web app where an operator can talk to Claude and hand it tasks that may run for up to 10 minutes.
+A private chat app that feels like Cursor: natural streaming chat, plus Claude working through a complicated task with tools.
 
-The browser never calls Claude. Next.js accepts the message, stores a job, and returns at once. A Fly worker in Tokyo runs the Claude call, writes progress, and saves the reply. The UI follows that job until it finishes, fails, or is cancelled.
+This first version copies the chat-and-agent loop. It does not copy the full Cursor editor, file tree, or terminal UI.
+
+The design goal is the least code that still does both jobs. One Next.js app on Fly Tokyo. The browser sends every prompt to Fly. Fly calls Claude and streams the reply back.
 
 ### Stack
 
 | Layer | Choice | Why |
 | --- | --- | --- |
-| UI | React + Next.js App Router | Chat pages and API routes in one app |
+| UI | assistant-ui | Ready chat thread: streaming, markdown, stop, retry, tool display |
+| Stream client | Vercel AI SDK `useChat` | Reads the Fly stream and tracks status, errors, and abort |
+| Server | Next.js App Router on Fly | One app for pages and `/api/chat` |
+| Model | Claude via `@ai-sdk/anthropic` | Direct Anthropic calls from Fly. No Vercel host required |
+| Agent loop | AI SDK `streamText` + tools | Claude can call tools across several steps |
+| Store | Fly Managed Postgres in `nrt` | Chat threads and saved messages |
 | Host | Fly.io Tokyo, region `nrt` | Japan region that stays open after the 2027 Fly consolidation |
-| Chat model | Claude Messages API | Streaming replies and tool use |
-| Store | Fly Managed Postgres in `nrt` | Conversations, jobs, and progress events |
-| Queue | Postgres `jobs` table | No Redis. Worker claims rows with `FOR UPDATE SKIP LOCKED` |
 
-Default models:
+Default model: `claude-opus-5-6` for chat and complicated tasks. Use `claude-sonnet-5-6` only if a cheaper fast path is needed later.
 
-- Short chat: `claude-sonnet-5-6`
-- Long task: `claude-opus-5-6`
-- Harder long task, if needed later: `claude-fable-5-2`
+The Anthropic key stays on Fly. The browser never calls Claude.
 
-The Anthropic key stays on the server. It is never sent to the browser.
+### Why this is the simple shape
 
-### Runtime shape
+- One process. No worker, no job queue, no Redis in v1.
+- assistant-ui renders the chat. Do not hand-build token rendering.
+- AI SDK owns the stream format, tool parts, errors, and stop.
+- Complicated tasks are the same chat turn, with tools and a step limit.
+- Postgres only stores threads. It is not a custom event bus.
 
-Two Fly process groups, same Docker image, region `nrt`:
+Tradeoff: if the tab closes mid-run, v1 stops that run. Saved messages remain. Resume-after-reload can be added later with AI SDK resumable streams. That needs Redis and more routes, so it stays out of v1.
 
-1. `web`: Next.js. Serves the UI and the HTTP API. Target size: `shared-cpu-1x`, 1 GB.
-2. `worker`: Node process. Claims jobs and calls Claude. Target size: `shared-cpu-2x`, 2 GB. Keep at least one worker running.
+### Runtime
+
+One Fly web machine in `nrt`. Target size: `shared-cpu-2x`, 2 GB, so a tool-using run has room.
 
 Tokyo compute is 1.308× the Ashburn price. Managed Postgres can also run in `nrt`.
 
-A 10-minute Claude call must not sit inside one browser request. Fly closes idle HTTP connections, and a closed tab must not kill the task. The job lives in Postgres. The UI can reload and resume from the job id.
+A complicated task may take up to 10 minutes. Keep the `/api/chat` stream open for that run. Set `streamText` `timeout.totalMs` to 15 minutes. Raise Fly `idle_timeout` so a quiet stretch does not drop the connection. Tokens and tool events keep the stream alive.
 
 ### Packages
 
 Create the app with `npx create-next-app@latest`. Use TypeScript and the App Router.
 
-Runtime:
+```bash
+npm install ai @ai-sdk/react @ai-sdk/anthropic @assistant-ui/react @assistant-ui/ai-sdk pg drizzle-orm zod
+npm install -D typescript @types/node @types/react @types/react-dom drizzle-kit
+```
 
-- `next`, `react`, `react-dom`
-- `@anthropic-ai/sdk`
-- `pg`
-- `drizzle-orm`
-- `zod`
+Later, when browser extraction is added: `playwright`.
 
-Dev:
+`next.config` sets `output: "standalone"`. Node.js 20 or later.
 
-- `typescript`, `@types/node`, `@types/react`, `@types/react-dom`
-- `drizzle-kit`
-
-Later, when browser extraction jobs are added: `playwright`.
-
-`next.config` sets `output: "standalone"` so the Fly image stays small. Node.js 20 or later.
+Scaffold the chat UI with `npx assistant-ui@latest init`.
 
 ### Data
 
 | Table | Holds |
 | --- | --- |
-| `conversations` | id, title, created_at |
-| `messages` | conversation_id, role, content, created_at |
-| `jobs` | id, conversation_id, status, model, kind (`chat` or `long_task`), error, cancel_requested, heartbeat_at, started_at, finished_at |
-| `job_events` | job_id, seq, type (`token`, `status`, `tool`, `error`, `done`), payload |
+| `chats` | id, title, created_at, updated_at |
+| `messages` | chat_id, AI SDK `UIMessage` JSON, created_at |
 
-Job status: `queued` → `running` → `succeeded` | `failed` | `cancelled`.
-
-A worker heartbeat older than 60 seconds means the job can be claimed again, unless it already finished.
+Save the full message list after each finished turn, including tool parts. On reload, load those messages into assistant-ui.
 
 ### Endpoints
 
-All routes are Next.js route handlers. Auth is a server session cookie. Unauthenticated calls return 401.
+Auth is a server session cookie. Unauthenticated calls return 401.
 
 | Method | Path | Does |
 | --- | --- | --- |
 | `POST` | `/api/login` | Check the operator password. Set the session cookie |
 | `POST` | `/api/logout` | Clear the session |
-| `GET` | `/api/conversations` | List conversations |
-| `POST` | `/api/conversations` | Create a conversation |
-| `GET` | `/api/conversations/:id` | Conversation plus messages |
-| `POST` | `/api/conversations/:id/messages` | Save the user message, enqueue a job, return `{ jobId }` |
-| `GET` | `/api/jobs/:id` | Job status, error, and final assistant text |
-| `GET` | `/api/jobs/:id/events` | Server-sent events of tokens and status |
-| `POST` | `/api/jobs/:id/cancel` | Set `cancel_requested` |
+| `GET` | `/api/chats` | List threads |
+| `POST` | `/api/chats` | Create a thread |
+| `GET` | `/api/chats/:id` | Load saved messages |
+| `POST` | `/api/chat` | Accept the prompt, run Claude, stream the reply |
 
-`POST /api/conversations/:id/messages` body:
-
-```json
-{ "content": "…", "kind": "chat" }
-```
-
-`kind` is `chat` or `long_task`. The handler returns in under a second. It does not wait for Claude.
+`POST /api/chat` is the AI SDK chat route. It receives the thread id and messages, calls `streamText`, and returns `toUIMessageStreamResponse()`.
 
 ### Data flow
 
-Short chat and a 10-minute task use the same path.
+1. Operator signs in and opens a thread.
+2. UI loads saved messages from `GET /api/chats/:id`.
+3. Operator sends a prompt. assistant-ui posts to `/api/chat` on Fly.
+4. Fly loads the thread, calls Claude with the tool set, and streams UI message parts back.
+5. assistant-ui renders text as it arrives, and renders tool calls as they run.
+6. If Claude calls a tool, Fly runs it and continues the same turn until Claude stops or hits the step limit.
+7. When the turn ends, Fly saves the messages.
+8. Stop aborts the current stream. An error sets chat status to `error` and the UI shows a retry.
 
-1. Operator opens the chat page and signs in.
-2. UI creates or loads a conversation.
-3. Operator sends a message. UI calls `POST /api/conversations/:id/messages`.
-4. Web writes the user message and a `queued` job, then returns `jobId`.
-5. UI opens `GET /api/jobs/:id/events`.
-6. Worker claims the job, sets `running`, and loads prior messages.
-7. Worker calls Claude with `stream: true`.
-8. Each text delta is appended to `job_events`. The SSE route tails those rows and pushes them to the browser.
-9. If Claude asks for a tool, the worker runs the tool, writes a `tool` event, and continues the same job.
-10. Worker writes the assistant message, sets `succeeded`, and emits `done`.
-11. If the worker crashes, another worker reclaims the stale job. If Claude or a tool fails, the job is `failed` and the UI shows the error.
-12. Cancel sets the flag. The worker stops at the next safe point and marks `cancelled`.
+### Tools for complicated tasks
 
-The SSE stream must send a byte at least every few seconds, including a heartbeat comment, so Fly does not treat the connection as idle.
+Start with a small server tool set. Add tools only when a task needs them.
 
-### Worker rules
+- Read saved operator-case files and planning notes
+- Look up a stored extract or report
+- Run a named operator task later, such as a 蓝鲸BI extract
 
-- Hard stop at 15 minutes. A 10-minute task needs headroom. Past that, mark `failed` with `timeout`.
-- One running job per conversation. A new message waits until the current job ends.
-- Check `cancel_requested` between Claude turns and tool calls.
-- Write `heartbeat_at` while the job runs.
-- On Playwright failure, follow the existing rule: save the error, notify the operator, stop. Do not start the agentic browser.
+Use `stopWhen: isStepCount(20)` so a tool loop cannot run forever. A Playwright tool follows the existing rule: on failure, save the error, notify the operator, and stop. Do not start the agentic browser.
 
 ### Setup
 
 Local:
 
 1. `npx create-next-app@latest`
-2. Install the packages above.
+2. Install the packages above and run `npx assistant-ui@latest init`.
 3. Run Postgres locally. Set `DATABASE_URL`.
 4. Set `ANTHROPIC_API_KEY` and `OPERATOR_PASSWORD` in `.env.local`. Do not commit that file.
 5. Apply the Drizzle schema.
-6. Run `npm run dev` for the web app and `npm run worker` for the worker.
+6. Run `npm run dev`. Send a short chat, then a tool-using task.
 
 Fly:
 
@@ -325,27 +307,22 @@ Fly:
 2. `fly launch --region nrt`. Keep the generated `Dockerfile` and `fly.toml`.
 3. Create Managed Postgres in `nrt` and attach it so Fly sets `DATABASE_URL`.
 4. Set secrets: `fly secrets set ANTHROPIC_API_KEY=… OPERATOR_PASSWORD=… SESSION_SECRET=…`
-5. In `fly.toml`, set `primary_region = "nrt"`, process groups `web` and `worker`, and `[http_service] processes = ["web"]`.
-6. Scale: `fly scale count web=1 worker=1 --region nrt`.
-7. `fly deploy`.
-8. Open the `*.fly.dev` URL, sign in, send a short chat, then send a long task and confirm the job survives a page reload.
+5. In `fly.toml`, set `primary_region = "nrt"` and raise `[http_service.http_options] idle_timeout`.
+6. `fly deploy`.
+7. Open the `*.fly.dev` URL and confirm a streamed chat and a multi-step tool task both work.
 
 `fly.toml` sketch:
 
 ```toml
 primary_region = "nrt"
 
-[processes]
-  web = "node server.js"
-  worker = "node worker.js"
-
 [http_service]
   internal_port = 3000
   force_https = true
-  processes = ["web"]
-```
 
-The worker image must include `worker.js`. The standalone Next server alone is not enough.
+  [http_service.http_options]
+    idle_timeout = 900
+```
 
 ### Secrets and limits
 
@@ -353,6 +330,7 @@ The worker image must include `worker.js`. The standalone Next server alone is n
 - This public repository stores none of those values.
 - The first version is single-operator. No public signup.
 - Claude usage is billed by Anthropic, separate from Fly.
+- v1 does not keep a run alive after the browser disconnects.
 
 ## Architecture: Playwright codegen agent
 
