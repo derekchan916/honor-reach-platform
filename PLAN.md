@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Cursor-like Claude chat agent, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Cursor-like Claude chat agent on Fly with Supabase, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
 
 Upcoming asks:
 
@@ -123,7 +123,7 @@ If the upload cannot finish, send the daily email with the filled `Task1-产品�
 
 Start with Option A verification. Build Option B only if native sync does not put 箱库存 onto ERP.
 
-1. Load credentials from a private secret store. Do not read them from this public repository.
+1. Load credentials from Fly secrets or another private secret store. Do not read them from this public repository.
 2. Pull the OMS 箱库存 snapshot for every warehouse in scope.
 3. Save the raw snapshot with the run date.
 4. Convert carton rows to SKU units: `sku_units = carton_quantity * units_per_carton`. Keep carton quantity as well, because the ask is specifically 箱库存.
@@ -173,7 +173,7 @@ Open mapping questions:
 4. If it does, build the daily checker, template fill, and exception report.
 5. If it does not, build the OMS API pull, conversion, ERP adjustment, and post-write comparison.
 6. Run in report-only mode for several days before allowing ERP writes.
-7. Turn on the daily schedule only after the comparison is clean.
+7. Turn on the daily schedule only after the comparison is clean. Supabase Cron starts the run. Fly does the extract and the ERP update.
 
 ### Open questions for Task 1
 
@@ -184,7 +184,7 @@ Open mapping questions:
 5. Should the daily target be carton quantity or SKU units?
 6. Can `Task1-产品库存表` be added to `operator-cases/`?
 7. Who should receive the daily email, and is that email still required after 领星 is updated?
-8. Where should OMS and ERP secrets live, given that this repository is public?
+8. Where should OMS and ERP secrets live, given that this repository is public? The chat architecture stores runtime secrets on Fly.
 
 ## Architecture: Cursor-like Claude chat
 
@@ -194,7 +194,18 @@ A private chat app that feels like Cursor: natural streaming chat, plus Claude w
 
 This first version copies the chat-and-agent loop. It does not copy the full Cursor editor, file tree, or terminal UI.
 
-The design goal is the least code that still does both jobs. One Next.js app on Fly Tokyo. The browser sends every prompt to Fly. Fly calls Claude and streams the reply back.
+The design goal is the least code that still does both jobs. Fly Tokyo hosts the Next.js app and runs every long job. Supabase Tokyo holds auth, users, chats, and the rest of the app data. The browser signs in with Supabase. Chat prompts go to Fly. Fly calls Claude and streams the reply back.
+
+### Split
+
+| Piece | Where |
+| --- | --- |
+| Chat UI, APIs, Claude calls, long jobs | Fly Tokyo, region `nrt` |
+| Auth, users, chats, other data | Supabase Tokyo, region `ap-northeast-1` |
+| Viewing rows, cron, Auth and database logs | Supabase dashboard |
+| Long-run process logs | Fly |
+
+Fly runs the app. Supabase stores the data and handles login. Put both in Tokyo so a Fly write to Supabase stays in the same region.
 
 ### Stack
 
@@ -202,25 +213,28 @@ The design goal is the least code that still does both jobs. One Next.js app on 
 | --- | --- | --- |
 | UI | assistant-ui | Ready chat thread: streaming, markdown, stop, retry, tool display |
 | Stream client | Vercel AI SDK `useChat` | Reads the Fly stream and tracks status, errors, and abort |
+| Auth | Supabase Auth | Login, sessions, and the user list in the Supabase dashboard |
 | Server | Next.js App Router on Fly | One app for pages and `/api/chat` |
 | Model | Claude via `@ai-sdk/anthropic` | Direct Anthropic calls from Fly. No Vercel host required |
 | Agent loop | AI SDK `streamText` + tools | Claude can call tools across several steps |
-| Store | Fly Managed Postgres in `nrt` | Chat threads and saved messages |
+| Store | Supabase Postgres in Tokyo | Users, chats, messages, extracts, and run logs |
+| Schedule | Supabase Cron | Starts the daily extract. Fly runs the long work |
 | Host | Fly.io Tokyo, region `nrt` | Japan region that stays open after the 2027 Fly consolidation |
 
 Default model: `claude-opus-5-6` for chat and complicated tasks. Use `claude-sonnet-5-6` only if a cheaper fast path is needed later.
 
-The Anthropic key stays on Fly. The browser never calls Claude.
+The Anthropic key and the Supabase service role key stay on Fly. The browser never calls Claude. The browser uses the Supabase anon key only for Auth.
 
 ### Why this is the simple shape
 
-- One process. No worker, no job queue, no Redis in v1.
+- One Fly process. No worker, no job queue, no Redis in v1.
 - assistant-ui renders the chat. Do not hand-build token rendering.
 - AI SDK owns the stream format, tool parts, errors, and stop.
 - Complicated tasks are the same chat turn, with tools and a step limit.
-- Postgres only stores threads. It is not a custom event bus.
+- Supabase Auth and the dashboard cover login, row viewing, cron, and Auth logs.
+- Chats live in Supabase next to the user who owns them.
 
-Closing the tab does not stop the run. The Claude call lives on the Fly machine, not in the browser. The browser only watches the stream. If the tab closes, Fly keeps going, saves progress to Postgres, and the finished reply is there on reload.
+Closing the tab does not stop the run. The Claude call lives on the Fly machine, not in the browser. The browser only watches the stream. If the tab closes, Fly keeps going, saves progress to Supabase, and the finished reply is there on reload.
 
 Do not pass the browser request abort signal into `streamText`. A disconnect is not a cancel. Only the Stop button cancels the run.
 
@@ -230,7 +244,7 @@ If the Fly machine itself restarts mid-run, that in-memory run stops. Saved mess
 
 One Fly web machine in `nrt`. Target size: `shared-cpu-2x`, 2 GB, so a tool-using run has room.
 
-Tokyo compute is 1.308× the Ashburn price. Managed Postgres can also run in `nrt`.
+Tokyo compute is 1.308× the Ashburn price. Create the Supabase project in `ap-northeast-1`.
 
 A complicated task may take up to 10 minutes. Keep the `/api/chat` stream open for that run. Set `streamText` `timeout.totalMs` to 15 minutes. Raise Fly `idle_timeout` so a quiet stretch does not drop the connection. Tokens and tool events keep the stream alive.
 
@@ -239,8 +253,8 @@ A complicated task may take up to 10 minutes. Keep the `/api/chat` stream open f
 Create the app with `npx create-next-app@latest`. Use TypeScript and the App Router.
 
 ```bash
-npm install ai @ai-sdk/react @ai-sdk/anthropic @assistant-ui/react @assistant-ui/ai-sdk pg drizzle-orm zod
-npm install -D typescript @types/node @types/react @types/react-dom drizzle-kit
+npm install ai @ai-sdk/react @ai-sdk/anthropic @assistant-ui/react @assistant-ui/ai-sdk @supabase/supabase-js @supabase/ssr zod
+npm install -D typescript @types/node @types/react @types/react-dom
 ```
 
 Later, when browser extraction is added: `playwright`.
@@ -251,48 +265,66 @@ Scaffold the chat UI with `npx assistant-ui@latest init`.
 
 ### Data
 
+Create these tables in the Supabase project. Use the dashboard SQL editor or a SQL migration. Turn on row-level security so a signed-in user can read only their own chats. Fly writes with the service role key.
+
 | Table | Holds |
 | --- | --- |
-| `chats` | id, title, status (`idle`, `running`, `error`), created_at, updated_at |
+| `chats` | id, user_id, title, status (`idle`, `running`, `error`), created_at, updated_at |
 | `messages` | chat_id, AI SDK `UIMessage` JSON, created_at |
+| `job_runs` | id, user_id, task name, status, result or error, started_at, finished_at |
+
+`user_id` matches the Supabase Auth user. Extracts, reports, and other app data also live in Supabase, so they can be opened in the dashboard.
 
 Save messages as the turn runs, including partial text and tool parts. On reload, load those messages into assistant-ui. If the run is still going, the UI polls `GET /api/chats/:id` until the turn finishes.
 
 ### Endpoints
 
-Auth is a server session cookie. Unauthenticated calls return 401.
+The browser signs in and out with Supabase Auth. Fly chat routes check the Supabase session. Unauthenticated calls return 401.
 
 | Method | Path | Does |
 | --- | --- | --- |
-| `POST` | `/api/login` | Check the operator password. Set the session cookie |
-| `POST` | `/api/logout` | Clear the session |
-| `GET` | `/api/chats` | List threads |
-| `POST` | `/api/chats` | Create a thread |
+| `GET` | `/api/chats` | List the signed-in user's threads |
+| `POST` | `/api/chats` | Create a thread for that user |
 | `GET` | `/api/chats/:id` | Load saved messages |
 | `POST` | `/api/chat` | Accept the prompt, start the Claude run on Fly, stream the reply |
 | `POST` | `/api/chat/stop` | Cancel the active run for a thread |
+| `POST` | `/api/jobs/daily-inventory` | Accept the cron call, start the Task 1 run on Fly, return at once |
 
 `POST /api/chat` is the AI SDK chat route. It receives the thread id and messages, starts `streamText` on the server, and returns `toUIMessageStreamResponse()`. The run is owned by Fly. Closing the browser stream does not abort it.
 
+`POST /api/jobs/daily-inventory` checks `CRON_SECRET`. Supabase Cron calls it. The handler starts the job and returns. It does not wait for the extract to finish.
+
 ### Data flow
 
-1. Operator signs in and opens a thread.
-2. UI loads saved messages from `GET /api/chats/:id`.
+1. Operator signs in with Supabase Auth and opens a thread.
+2. UI loads saved messages from `GET /api/chats/:id`. Fly reads them from Supabase.
 3. Operator sends a prompt. assistant-ui posts to `/api/chat` on Fly.
-4. Fly loads the thread, starts Claude with the tool set, and streams UI message parts back.
+4. Fly checks the Supabase session, loads the thread, starts Claude with the tool set, and streams UI message parts back.
 5. assistant-ui renders text as it arrives, and renders tool calls as they run.
 6. If Claude calls a tool, Fly runs it and continues the same turn until Claude stops or hits the step limit.
-7. Fly writes progress to Postgres while the turn runs.
+7. Fly writes progress to Supabase while the turn runs.
 8. If the tab closes, Fly keeps the run going and finishes the save.
 9. On reload, the UI loads the saved thread. If the run is still active, it polls until the reply is complete.
 10. Stop calls `/api/chat/stop` and aborts the Fly run. An error sets chat status to `error` and the UI shows a retry.
+
+### Daily extract
+
+Task 1 is the daily OMS 箱库存 pull and 领星 update.
+
+1. Supabase Cron fires on the schedule.
+2. It calls `POST /api/jobs/daily-inventory` on Fly and returns.
+3. Fly runs the extract. If a site has no stable API, it uses the Playwright path.
+4. Fly saves the result, or the error, in `job_runs` on Supabase.
+5. If the run fails, notify the operator and stop.
+
+Supabase Cron starts the job. Fly runs the long work. A hosted Supabase Edge Function stops at 150 seconds on the free plan and 400 seconds on paid plans, and it has no browser. Keep each cron job itself short: call Fly, then exit.
 
 ### Tools for complicated tasks
 
 Start with a small server tool set. Add tools only when a task needs them.
 
 - Read saved operator-case files and planning notes
-- Look up a stored extract or report
+- Look up a stored extract or report in Supabase
 - Run a named operator task later, such as a 蓝鲸BI extract
 
 Use `stopWhen: isStepCount(20)` so a tool loop cannot run forever. A Playwright tool follows the existing rule: on failure, save the error, notify the operator, and stop. Do not start the agentic browser.
@@ -303,20 +335,20 @@ Local:
 
 1. `npx create-next-app@latest`
 2. Install the packages above and run `npx assistant-ui@latest init`.
-3. Run Postgres locally. Set `DATABASE_URL`.
-4. Set `ANTHROPIC_API_KEY` and `OPERATOR_PASSWORD` in `.env.local`. Do not commit that file.
-5. Apply the Drizzle schema.
-6. Run `npm run dev`. Send a short chat, then a tool-using task. Close the tab mid-run and confirm the reply is saved after reload.
+3. Create a Supabase project in Tokyo. Enable Auth. Create the tables above.
+4. Set `ANTHROPIC_API_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `CRON_SECRET` in `.env.local`. Do not commit that file.
+5. Run `npm run dev`. Sign in, send a short chat, then a tool-using task. Close the tab mid-run and confirm the reply is saved in Supabase after reload.
 
-Fly:
+Fly and Supabase:
 
 1. Install `flyctl` and sign in.
 2. `fly launch --region nrt`. Keep the generated `Dockerfile` and `fly.toml`.
-3. Create Managed Postgres in `nrt` and attach it so Fly sets `DATABASE_URL`.
-4. Set secrets: `fly secrets set ANTHROPIC_API_KEY=… OPERATOR_PASSWORD=… SESSION_SECRET=…`
+3. Set secrets: `fly secrets set ANTHROPIC_API_KEY=… SUPABASE_SERVICE_ROLE_KEY=… CRON_SECRET=…`
+4. Set the public Supabase URL and anon key as Fly env vars.
 5. In `fly.toml`, set `primary_region = "nrt"` and raise `[http_service.http_options] idle_timeout`.
 6. `fly deploy`.
-7. Open the `*.fly.dev` URL and confirm a streamed chat and a multi-step tool task both work. Close the tab during a long run and confirm Fly finishes and saves the reply.
+7. In Supabase Cron, schedule the daily call to the Fly job endpoint. Store the cron secret in Supabase Vault.
+8. Open the `*.fly.dev` URL and confirm sign-in, a streamed chat, and a multi-step tool task. Close the tab during a long run and confirm Fly finishes and the reply is in Supabase.
 
 `fly.toml` sketch:
 
@@ -333,11 +365,13 @@ primary_region = "nrt"
 
 ### Secrets and limits
 
-- `ANTHROPIC_API_KEY`, `DATABASE_URL`, `OPERATOR_PASSWORD`, and `SESSION_SECRET` live in Fly secrets.
+- `ANTHROPIC_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `CRON_SECRET` live in Fly secrets.
+- `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` are public client values. The service role key stays on the server.
 - This public repository stores none of those values.
-- The first version is single-operator. No public signup.
-- Claude usage is billed by Anthropic, separate from Fly.
+- Supabase Auth owns signup and login. The first version can still limit access to the operator accounts you create.
+- Claude usage is billed by Anthropic, separate from Fly and Supabase.
 - A closed tab does not cancel a run. A Fly machine restart does.
+- Supabase logs cover Auth, Postgres, and Supabase APIs. The Claude run itself is in Fly logs.
 
 ## Architecture: Playwright codegen agent
 
