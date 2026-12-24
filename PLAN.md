@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1 only.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, plus the Playwright codegen agent used for browser extraction tasks such as Task 2.
 
 Upcoming asks:
 
@@ -185,3 +185,62 @@ Open mapping questions:
 6. Can `Task1-产品库存表` be added to `operator-cases/`?
 7. Who should receive the daily email, and is that email still required after 领星 is updated?
 8. Where should OMS and ERP secrets live, given that this repository is public?
+
+## Architecture: Playwright codegen agent
+
+### Purpose
+
+The Playwright codegen agent generates and maintains Playwright scripts for browser tasks that have no stable API, starting with 蓝鲸BI Mercado Livre data extraction for Task 2.
+
+Its job is to turn a known business extraction into a repeatable script: log in, open the right report, locate the required fields, and extract the values. The first target flow is 交易分析 → 利润分析 on the Mercado Livre side of 蓝鲸BI.
+
+### Required input: target data schema
+
+The agent needs a clear target data schema before it writes or repairs a script. Without that schema it cannot tell which labels, columns, and pages matter.
+
+For the Task 2 Mercado Livre extract, the schema is the net-income field set:
+
+| Field | Meaning | Known 蓝鲸BI location |
+| --- | --- | --- |
+| 销售额 | Sales / revenue | 利润分析 summary and product table; also 店铺报表 and 订单管理 |
+| 退款金额 | Refund amount | 利润分析 product table; 订单管理 |
+| 采购成本 | Purchase cost | 利润分析; unit costs maintained in 配置 → 成本管理 |
+| 头程物流费 | First-leg freight | 利润分析; unit costs maintained in 成本管理 |
+| 平台佣金 | Platform commission | 利润分析; 订单管理 |
+| 平台物流费 | Platform logistics fee | 利润分析; 订单管理 |
+| 广告费 | Advertising fee | 利润分析 其他成本 |
+| 额外费用 | Extra fee, treated as overseas-warehouse cost in the Task 2 formula | 利润分析; unit costs maintained in 成本管理 |
+| 其他费用 | Other fee, treated as sales tax in the Task 2 formula | 利润分析; shop ratios in 成本管理 → 其他费用占比 |
+
+The schema should also name the site, shop scope, date range, currency, grain (shop, product, or order), and any related fields the extract must keep, such as 实际销售额, 实际销量, 税费, and 净利润.
+
+The agent uses this schema to decide what to search for on the page, what counts as a successful extract, and what a failing script missed.
+
+### Two-layer cascade
+
+The runtime is a two-layer cascade that shares one session store.
+
+1. Fast path: run the current Playwright script for a known flow. This is the normal daily path for a stable page such as 蓝鲸BI 利润分析.
+2. Agentic fallback: if the script fails, hand the same logged-in session to an agentic browser runner, either browser-use or computer-use. That runner re-derives selectors, navigation, and field locations from the live page and the target schema.
+
+The shared session store keeps cookies, local storage, the current URL, and the last successful page state. The fast path and the fallback both read and write that store, so a fallback run does not log in again unless the session has expired.
+
+### Codegen and self-healing
+
+When an agentic fallback succeeds, the codegen agent records:
+
+- The selectors and navigation steps that worked
+- The extracted values, checked against the target schema
+- The page URL, site, shop scope, and date range
+
+It then emits or updates a Playwright script for that flow.
+
+When a Playwright run fails, the agent accepts the error trace: missing selector, timeout, unexpected page, empty table, or schema mismatch. It patches the existing script from that trace and from the latest successful agentic run. It does not rewrite the whole script unless the flow itself has changed.
+
+Over time this moves the suite toward self-healing tests: known flows stay on the fast Playwright path, breakages fall back to the agentic browser, and successful recoveries become the next script patch.
+
+### Boundaries
+
+- Credentials stay in a private secret store. They are not written into generated scripts or into this public repository.
+- A fallback run may read pages and extract values. It does not change costs, bind shops, or submit business updates unless a later task explicitly requires that.
+- A script is not promoted until the extracted fields match the target schema.
