@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Cursor-like Claude chat agent on Fly with Supabase, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, two Cursor-like Claude chat options, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
 
 Upcoming asks:
 
@@ -173,7 +173,7 @@ Open mapping questions:
 4. If it does, build the daily checker, template fill, and exception report.
 5. If it does not, build the OMS API pull, conversion, ERP adjustment, and post-write comparison.
 6. Run in report-only mode for several days before allowing ERP writes.
-7. Turn on the daily schedule only after the comparison is clean. Supabase Cron starts the run. Fly does the extract and the ERP update.
+7. Turn on the daily schedule only after the comparison is clean. Supabase Cron starts the run. The chosen chat host does the extract and the ERP update.
 
 ### Open questions for Task 1
 
@@ -184,9 +184,16 @@ Open mapping questions:
 5. Should the daily target be carton quantity or SKU units?
 6. Can `Task1-产品库存表` be added to `operator-cases/`?
 7. Who should receive the daily email, and is that email still required after 领星 is updated?
-8. Where should OMS and ERP secrets live, given that this repository is public? The chat architecture stores runtime secrets on Fly.
+8. Where should OMS and ERP secrets live, given that this repository is public? Option A stores runtime secrets on Fly. Option B stores them on Vercel.
 
-## Architecture: Cursor-like Claude chat
+## Chat architecture choices
+
+Two options are written below. Neither is selected yet.
+
+- Option A: Fly runs the Next.js app and the long jobs. Supabase holds auth, chats, and other data.
+- Option B: Vercel Pro runs the Next.js app. Supabase holds auth, chats, and other data. Redis lets a long reply resume after the tab closes.
+
+## Architecture option A: Fly and Supabase
 
 ### Purpose
 
@@ -372,6 +379,184 @@ primary_region = "nrt"
 - Claude usage is billed by Anthropic, separate from Fly and Supabase.
 - A closed tab does not cancel a run. A Fly machine restart does.
 - Supabase logs cover Auth, Postgres, and Supabase APIs. The Claude run itself is in Fly logs.
+
+## Architecture option B: Vercel Pro and Supabase
+
+### Purpose
+
+Same chat goal as option A: natural streaming chat, plus Claude working through a complicated task with tools.
+
+This is the more common Next.js shape. Vercel Pro hosts the app in Tokyo. Supabase Tokyo holds auth, users, chats, and the rest of the app data. A long reply keeps running after the tab closes, and the page can reconnect to that stream.
+
+### Split
+
+| Piece | Where |
+| --- | --- |
+| Chat UI and API routes | Vercel Pro, Tokyo `hnd1` |
+| Live stream replay | Redis, such as Upstash |
+| Auth, users, chats, other data | Supabase Tokyo, region `ap-northeast-1` |
+| Viewing rows, cron, Auth and database logs | Supabase dashboard |
+| Long agent runs that must survive a deploy or crash | Vercel Workflows |
+| Daily Playwright extract | Vercel Sandbox |
+
+Vercel runs the app. Supabase stores the data and handles login. Redis holds the live stream so a reload can replay it. Put the Vercel functions, Redis, and Supabase in Tokyo.
+
+### Stack
+
+| Layer | Choice | Why |
+| --- | --- | --- |
+| UI | assistant-ui | Ready chat thread: streaming, markdown, stop, retry, tool display |
+| Stream client | Vercel AI SDK `useChat` with `resume: true` | Reconnects to an active stream after reload or a dropped tab |
+| Auth | Supabase Auth | Login, sessions, and the user list in the Supabase dashboard |
+| Server | Next.js App Router on Vercel Pro | One app for pages and `/api/chat` |
+| Model | Claude via `@ai-sdk/anthropic` | Direct Anthropic calls from the Vercel route |
+| Agent loop | AI SDK `streamText` + tools | Claude can call tools across several steps |
+| Live stream | `resumable-stream` + Redis | Keeps the reply available after the browser disconnects |
+| Store | Supabase Postgres in Tokyo | Users, chats, messages, extracts, and run logs |
+| Durable runs | Vercel Workflows + `WorkflowAgent` | A run can survive a deploy, a crash, or a wait between steps |
+| Browser jobs | Vercel Sandbox | Playwright needs a real browser. A normal Vercel function is a poor fit |
+| Schedule | Supabase Cron | Starts the daily extract. Sandbox or a workflow runs the long work |
+| Host | Vercel Pro, region `hnd1` | Tokyo functions, and Pro is required for a turn longer than 5 minutes |
+
+Default model: `claude-opus-5-6` for chat and complicated tasks. Use `claude-sonnet-5-6` only if a cheaper fast path is needed later.
+
+The Anthropic key, the Supabase service role key, and the Redis credentials stay on Vercel. The browser never calls Claude. The browser uses the Supabase anon key only for Auth.
+
+### Why this option
+
+- This is the usual Next.js + Supabase chat stack.
+- Vercel Pro can keep one function open for up to 800 seconds, about 13 minutes. That covers a 10-minute turn.
+- A 30-minute function limit exists in beta on Pro.
+- Hobby stops at 300 seconds, so Hobby cannot cover a 10-minute turn.
+- Closing the tab does not cancel generation. `useChat` treats that as a disconnect.
+- On reload, `resume: true` calls `GET /api/chat/:id/stream` and replays the active stream.
+- Only the Stop button cancels the run.
+
+A single function still dies at its `maxDuration`. Use Workflows when a task must survive a deploy or continue past one function. Each workflow step still has to finish inside the function limit. The workflow run itself has no overall time limit.
+
+Do not pass the browser request abort signal into `streamText`. Leave Vercel `supportsCancellation` off for the chat route. A disconnect is not a cancel.
+
+### Runtime
+
+Deploy the Next.js app to Vercel Pro. Set the chat route to Tokyo and raise `maxDuration` to 800.
+
+```ts
+export const maxDuration = 800;
+```
+
+Keep the stream alive with Next.js `after()`. The route tees the SSE stream into Redis through `resumable-stream`. Finished messages are saved in Supabase.
+
+A complicated task may take up to 10 minutes. Tokens and tool events keep the stream alive. If a turn needs more than one function lifetime, start a Workflow instead of holding one request open.
+
+### Packages
+
+Create the app with `npx create-next-app@latest`. Use TypeScript and the App Router.
+
+```bash
+npm install ai @ai-sdk/react @ai-sdk/anthropic @assistant-ui/react @assistant-ui/ai-sdk @supabase/supabase-js @supabase/ssr resumable-stream redis zod
+npm install -D typescript @types/node @types/react @types/react-dom
+```
+
+Later, for durable agent runs: `workflow @ai-sdk/workflow`.
+
+Later, for browser extraction: `@vercel/sandbox` and `playwright`.
+
+Scaffold the chat UI with `npx assistant-ui@latest init`.
+
+### Data
+
+Use the same Supabase tables as option A: `chats`, `messages`, and `job_runs`. Add `active_stream_id` on `chats` so a reload can find the live stream.
+
+Redis stores the resumable stream bytes. Those streams expire after the time set in `resumable-stream`. Supabase keeps the finished messages.
+
+Turn on row-level security so a signed-in user can read only their own chats. The Vercel route writes with the service role key.
+
+### Endpoints
+
+The browser signs in and out with Supabase Auth. Chat routes check the Supabase session. Unauthenticated calls return 401.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `GET` | `/api/chats` | List the signed-in user's threads |
+| `POST` | `/api/chats` | Create a thread for that user |
+| `GET` | `/api/chats/:id` | Load saved messages |
+| `POST` | `/api/chat` | Accept the prompt, start Claude, stream the reply, and save the stream in Redis |
+| `GET` | `/api/chat/:id/stream` | Resume the active stream. Return 204 if none is active |
+| `POST` | `/api/chat/:id/stop` | Cancel the active run for a thread |
+| `POST` | `/api/jobs/daily-inventory` | Accept the cron call, start the Task 1 run, return at once |
+
+`POST /api/chat` starts `streamText` and returns the UI message stream. `after()` keeps the function alive so Redis can finish storing the stream after the browser disconnects.
+
+`GET /api/chat/:id/stream` is the resume route. `useChat` calls it on mount when `resume` is true.
+
+`POST /api/jobs/daily-inventory` checks `CRON_SECRET`. Supabase Cron calls it. The handler starts the job and returns.
+
+### Data flow
+
+1. Operator signs in with Supabase Auth and opens a thread.
+2. UI loads saved messages from `GET /api/chats/:id`.
+3. If that chat has an active stream, `useChat` reconnects through `GET /api/chat/:id/stream`.
+4. Operator sends a prompt. assistant-ui posts to `/api/chat` on Vercel.
+5. Vercel checks the Supabase session, starts Claude, and streams UI message parts back.
+6. The same stream is written to Redis. `active_stream_id` is saved on the chat.
+7. assistant-ui renders text as it arrives, and renders tool calls as they run.
+8. If the tab closes, Vercel keeps the function going with `after()` until the turn finishes or `maxDuration` is reached.
+9. On reload, the UI loads saved messages and resumes the live stream if one is still active.
+10. Stop calls `/api/chat/:id/stop`. The client `stop()` call alone only disconnects. It does not cancel generation.
+
+### Daily extract
+
+Task 1 is the daily OMS 箱库存 pull and 领星 update.
+
+1. Supabase Cron fires on the schedule.
+2. It calls `POST /api/jobs/daily-inventory` on Vercel and returns.
+3. Vercel starts a Sandbox session, or a Workflow, for the extract.
+4. If a site has no stable API, that job uses the Playwright path inside Sandbox.
+5. The result, or the error, is saved in `job_runs` on Supabase.
+6. If the run fails, notify the operator and stop.
+
+A normal Vercel function is a poor place for Playwright, because Chromium is large. Sandbox can run a browser session for up to 24 hours on Pro. Keep the cron call itself short: start the job, then exit.
+
+### Tools for complicated tasks
+
+Start with the same small server tool set as option A.
+
+- Read saved operator-case files and planning notes
+- Look up a stored extract or report in Supabase
+- Run a named operator task later, such as a 蓝鲸BI extract
+
+Use `stopWhen: isStepCount(20)` so a tool loop cannot run forever. A Playwright tool follows the existing rule: on failure, save the error, notify the operator, and stop. Do not start the agentic browser.
+
+### Setup
+
+Local:
+
+1. `npx create-next-app@latest`
+2. Install the packages above and run `npx assistant-ui@latest init`.
+3. Create a Supabase project in Tokyo. Enable Auth. Create the tables, including `active_stream_id`.
+4. Create a Redis database in Tokyo.
+5. Set `ANTHROPIC_API_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `REDIS_URL`, and `CRON_SECRET` in `.env.local`. Do not commit that file.
+6. Run `npm run dev`. Sign in, send a short chat, then a tool-using task. Close the tab mid-run, reload, and confirm the reply resumes and is saved in Supabase.
+
+Vercel and Supabase:
+
+1. Create a Vercel Pro project and connect the repo.
+2. Set the function region to `hnd1`.
+3. Set the chat route `maxDuration` to 800.
+4. Add the same secrets and public Supabase values in the Vercel project settings.
+5. Deploy.
+6. In Supabase Cron, schedule the daily call to the Vercel job endpoint. Store the cron secret in Supabase Vault.
+7. Open the Vercel URL and confirm sign-in, a streamed chat, a reload during a long run, and a multi-step tool task.
+
+### Secrets and limits
+
+- `ANTHROPIC_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `REDIS_URL`, and `CRON_SECRET` live in Vercel environment variables.
+- `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` are public client values. The service role key stays on the server.
+- This public repository stores none of those values.
+- Supabase Auth owns signup and login. The first version can still limit access to the operator accounts you create.
+- Claude usage is billed by Anthropic. Vercel Pro, Redis, Sandbox, and Workflows are billed separately from Supabase.
+- A closed tab does not cancel a run. The run still stops if the function hits `maxDuration`, unless the work was started as a Workflow.
+- Supabase logs cover Auth, Postgres, and Supabase APIs. The Claude run itself is in Vercel logs.
 
 ## Architecture: Playwright codegen agent
 
