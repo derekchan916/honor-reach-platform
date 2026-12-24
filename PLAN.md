@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1, plus the Playwright codegen agent used for browser extraction tasks such as Task 2.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, the Claude chat stack for long tasks, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
 
 Upcoming asks:
 
@@ -185,6 +185,174 @@ Open mapping questions:
 6. Can `Task1-产品库存表` be added to `operator-cases/`?
 7. Who should receive the daily email, and is that email still required after 领星 is updated?
 8. Where should OMS and ERP secrets live, given that this repository is public?
+
+## Architecture: Claude chat and long tasks
+
+### Purpose
+
+A private web app where an operator can talk to Claude and hand it tasks that may run for up to 10 minutes.
+
+The browser never calls Claude. Next.js accepts the message, stores a job, and returns at once. A Fly worker in Tokyo runs the Claude call, writes progress, and saves the reply. The UI follows that job until it finishes, fails, or is cancelled.
+
+### Stack
+
+| Layer | Choice | Why |
+| --- | --- | --- |
+| UI | React + Next.js App Router | Chat pages and API routes in one app |
+| Host | Fly.io Tokyo, region `nrt` | Japan region that stays open after the 2027 Fly consolidation |
+| Chat model | Claude Messages API | Streaming replies and tool use |
+| Store | Fly Managed Postgres in `nrt` | Conversations, jobs, and progress events |
+| Queue | Postgres `jobs` table | No Redis. Worker claims rows with `FOR UPDATE SKIP LOCKED` |
+
+Default models:
+
+- Short chat: `claude-sonnet-5-6`
+- Long task: `claude-opus-5-6`
+- Harder long task, if needed later: `claude-fable-5-2`
+
+The Anthropic key stays on the server. It is never sent to the browser.
+
+### Runtime shape
+
+Two Fly process groups, same Docker image, region `nrt`:
+
+1. `web`: Next.js. Serves the UI and the HTTP API. Target size: `shared-cpu-1x`, 1 GB.
+2. `worker`: Node process. Claims jobs and calls Claude. Target size: `shared-cpu-2x`, 2 GB. Keep at least one worker running.
+
+Tokyo compute is 1.308× the Ashburn price. Managed Postgres can also run in `nrt`.
+
+A 10-minute Claude call must not sit inside one browser request. Fly closes idle HTTP connections, and a closed tab must not kill the task. The job lives in Postgres. The UI can reload and resume from the job id.
+
+### Packages
+
+Create the app with `npx create-next-app@latest`. Use TypeScript and the App Router.
+
+Runtime:
+
+- `next`, `react`, `react-dom`
+- `@anthropic-ai/sdk`
+- `pg`
+- `drizzle-orm`
+- `zod`
+
+Dev:
+
+- `typescript`, `@types/node`, `@types/react`, `@types/react-dom`
+- `drizzle-kit`
+
+Later, when browser extraction jobs are added: `playwright`.
+
+`next.config` sets `output: "standalone"` so the Fly image stays small. Node.js 20 or later.
+
+### Data
+
+| Table | Holds |
+| --- | --- |
+| `conversations` | id, title, created_at |
+| `messages` | conversation_id, role, content, created_at |
+| `jobs` | id, conversation_id, status, model, kind (`chat` or `long_task`), error, cancel_requested, heartbeat_at, started_at, finished_at |
+| `job_events` | job_id, seq, type (`token`, `status`, `tool`, `error`, `done`), payload |
+
+Job status: `queued` → `running` → `succeeded` | `failed` | `cancelled`.
+
+A worker heartbeat older than 60 seconds means the job can be claimed again, unless it already finished.
+
+### Endpoints
+
+All routes are Next.js route handlers. Auth is a server session cookie. Unauthenticated calls return 401.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `POST` | `/api/login` | Check the operator password. Set the session cookie |
+| `POST` | `/api/logout` | Clear the session |
+| `GET` | `/api/conversations` | List conversations |
+| `POST` | `/api/conversations` | Create a conversation |
+| `GET` | `/api/conversations/:id` | Conversation plus messages |
+| `POST` | `/api/conversations/:id/messages` | Save the user message, enqueue a job, return `{ jobId }` |
+| `GET` | `/api/jobs/:id` | Job status, error, and final assistant text |
+| `GET` | `/api/jobs/:id/events` | Server-sent events of tokens and status |
+| `POST` | `/api/jobs/:id/cancel` | Set `cancel_requested` |
+
+`POST /api/conversations/:id/messages` body:
+
+```json
+{ "content": "…", "kind": "chat" }
+```
+
+`kind` is `chat` or `long_task`. The handler returns in under a second. It does not wait for Claude.
+
+### Data flow
+
+Short chat and a 10-minute task use the same path.
+
+1. Operator opens the chat page and signs in.
+2. UI creates or loads a conversation.
+3. Operator sends a message. UI calls `POST /api/conversations/:id/messages`.
+4. Web writes the user message and a `queued` job, then returns `jobId`.
+5. UI opens `GET /api/jobs/:id/events`.
+6. Worker claims the job, sets `running`, and loads prior messages.
+7. Worker calls Claude with `stream: true`.
+8. Each text delta is appended to `job_events`. The SSE route tails those rows and pushes them to the browser.
+9. If Claude asks for a tool, the worker runs the tool, writes a `tool` event, and continues the same job.
+10. Worker writes the assistant message, sets `succeeded`, and emits `done`.
+11. If the worker crashes, another worker reclaims the stale job. If Claude or a tool fails, the job is `failed` and the UI shows the error.
+12. Cancel sets the flag. The worker stops at the next safe point and marks `cancelled`.
+
+The SSE stream must send a byte at least every few seconds, including a heartbeat comment, so Fly does not treat the connection as idle.
+
+### Worker rules
+
+- Hard stop at 15 minutes. A 10-minute task needs headroom. Past that, mark `failed` with `timeout`.
+- One running job per conversation. A new message waits until the current job ends.
+- Check `cancel_requested` between Claude turns and tool calls.
+- Write `heartbeat_at` while the job runs.
+- On Playwright failure, follow the existing rule: save the error, notify the operator, stop. Do not start the agentic browser.
+
+### Setup
+
+Local:
+
+1. `npx create-next-app@latest`
+2. Install the packages above.
+3. Run Postgres locally. Set `DATABASE_URL`.
+4. Set `ANTHROPIC_API_KEY` and `OPERATOR_PASSWORD` in `.env.local`. Do not commit that file.
+5. Apply the Drizzle schema.
+6. Run `npm run dev` for the web app and `npm run worker` for the worker.
+
+Fly:
+
+1. Install `flyctl` and sign in.
+2. `fly launch --region nrt`. Keep the generated `Dockerfile` and `fly.toml`.
+3. Create Managed Postgres in `nrt` and attach it so Fly sets `DATABASE_URL`.
+4. Set secrets: `fly secrets set ANTHROPIC_API_KEY=… OPERATOR_PASSWORD=… SESSION_SECRET=…`
+5. In `fly.toml`, set `primary_region = "nrt"`, process groups `web` and `worker`, and `[http_service] processes = ["web"]`.
+6. Scale: `fly scale count web=1 worker=1 --region nrt`.
+7. `fly deploy`.
+8. Open the `*.fly.dev` URL, sign in, send a short chat, then send a long task and confirm the job survives a page reload.
+
+`fly.toml` sketch:
+
+```toml
+primary_region = "nrt"
+
+[processes]
+  web = "node server.js"
+  worker = "node worker.js"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  processes = ["web"]
+```
+
+The worker image must include `worker.js`. The standalone Next server alone is not enough.
+
+### Secrets and limits
+
+- `ANTHROPIC_API_KEY`, `DATABASE_URL`, `OPERATOR_PASSWORD`, and `SESSION_SECRET` live in Fly secrets.
+- This public repository stores none of those values.
+- The first version is single-operator. No public signup.
+- Claude usage is billed by Anthropic, separate from Fly.
 
 ## Architecture: Playwright codegen agent
 
