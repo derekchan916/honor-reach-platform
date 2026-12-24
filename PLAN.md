@@ -8,7 +8,7 @@ This section is the starting point for the product definition. The rest of the a
 
 Source: `operator-cases/ai-prompt-20261207.md`.
 
-Each ask will be planned at execution level, one at a time. This draft covers Task 1, two Cursor-like Claude chat options, and the Playwright codegen agent used for browser extraction tasks such as Task 2.
+Each ask will be planned at execution level, one at a time. This draft covers Task 1, two Cursor-like Claude chat options, the Playwright codegen agent used for browser extraction tasks such as Task 2, and a Playwright viewer in the Next.js app.
 
 Upcoming asks:
 
@@ -211,6 +211,7 @@ The design goal is the least code that still does both jobs. Fly Tokyo hosts the
 | Auth, users, chats, other data | Supabase Tokyo, region `ap-northeast-1` |
 | Viewing rows, cron, Auth and database logs | Supabase dashboard |
 | Long-run process logs | Fly |
+| Playwright screenshots | Supabase Storage |
 
 Fly runs the app. Supabase stores the data and handles login. Put both in Tokyo so a Fly write to Supabase stays in the same region.
 
@@ -224,7 +225,7 @@ Fly runs the app. Supabase stores the data and handles login. Put both in Tokyo 
 | Server | Next.js App Router on Fly | One app for pages and `/api/chat` |
 | Model | Claude via `@ai-sdk/anthropic` | Direct Anthropic calls from Fly. No Vercel host required |
 | Agent loop | AI SDK `streamText` + tools | Claude can call tools across several steps |
-| Store | Supabase Postgres in Tokyo | Users, chats, messages, extracts, and run logs |
+| Store | Supabase Postgres and Storage in Tokyo | Users, chats, messages, extracts, run logs, and Playwright screenshots |
 | Schedule | Supabase Cron | Starts the daily extract. Fly runs the long work |
 | Host | Fly.io Tokyo, region `nrt` | Japan region that stays open after the 2027 Fly consolidation |
 
@@ -264,7 +265,7 @@ npm install ai @ai-sdk/react @ai-sdk/anthropic @assistant-ui/react @assistant-ui
 npm install -D typescript @types/node @types/react @types/react-dom
 ```
 
-Later, when browser extraction is added: `playwright`.
+Later, when browser extraction is added: `playwright` 1.59 or later, so `page.screencast` is available.
 
 `next.config` sets `output: "standalone"`. Node.js 20 or later.
 
@@ -278,9 +279,9 @@ Create these tables in the Supabase project. Use the dashboard SQL editor or a S
 | --- | --- |
 | `chats` | id, user_id, title, status (`idle`, `running`, `error`), created_at, updated_at |
 | `messages` | chat_id, AI SDK `UIMessage` JSON, created_at |
-| `job_runs` | id, user_id, task name, status, result or error, started_at, finished_at |
+| `job_runs` | id, user_id, task name, status, result or error, current_url, latest_screenshot_path, started_at, finished_at |
 
-`user_id` matches the Supabase Auth user. Extracts, reports, and other app data also live in Supabase, so they can be opened in the dashboard.
+`user_id` matches the Supabase Auth user. Extracts, reports, and other app data also live in Supabase, so they can be opened in the dashboard. Playwright screenshots go in a private Supabase Storage bucket. `job_runs.latest_screenshot_path` points at the newest image for that run.
 
 Save messages as the turn runs, including partial text and tool parts. On reload, load those messages into assistant-ui. If the run is still going, the UI polls `GET /api/chats/:id` until the turn finishes.
 
@@ -296,6 +297,8 @@ The browser signs in and out with Supabase Auth. Fly chat routes check the Supab
 | `POST` | `/api/chat` | Accept the prompt, start the Claude run on Fly, stream the reply |
 | `POST` | `/api/chat/stop` | Cancel the active run for a thread |
 | `POST` | `/api/jobs/daily-inventory` | Accept the cron call, start the Task 1 run on Fly, return at once |
+| `GET` | `/api/jobs/:id/view` | Return the current URL and latest Playwright screenshot for that run |
+| `GET` | `/api/jobs/:id/screencast` | Stream live Playwright frames to the open viewer panel |
 
 `POST /api/chat` is the AI SDK chat route. It receives the thread id and messages, starts `streamText` on the server, and returns `toUIMessageStreamResponse()`. The run is owned by Fly. Closing the browser stream does not abort it.
 
@@ -321,8 +324,9 @@ Task 1 is the daily OMS 箱库存 pull and 领星 update.
 1. Supabase Cron fires on the schedule.
 2. It calls `POST /api/jobs/daily-inventory` on Fly and returns.
 3. Fly runs the extract. If a site has no stable API, it uses the Playwright path.
-4. Fly saves the result, or the error, in `job_runs` on Supabase.
-5. If the run fails, notify the operator and stop.
+4. If Playwright is running, Fly saves a screenshot and the current URL after each action, and can stream live frames to the open viewer panel.
+5. Fly saves the result, or the error, in `job_runs` on Supabase.
+6. If the run fails, keep the failure screenshot, notify the operator, and stop.
 
 Supabase Cron starts the job. Fly runs the long work. A hosted Supabase Edge Function stops at 150 seconds on the free plan and 400 seconds on paid plans, and it has no browser. Keep each cron job itself short: call Fly, then exit.
 
@@ -397,6 +401,7 @@ This is the more common Next.js shape. Vercel Pro hosts the app in Tokyo. Supaba
 | Viewing rows, cron, Auth and database logs | Supabase dashboard |
 | Long agent runs that must survive a deploy or crash | Vercel Workflows |
 | Daily Playwright extract | Vercel Sandbox |
+| Playwright screenshots | Supabase Storage |
 
 Vercel runs the app. Supabase stores the data and handles login. Put the Vercel functions and Supabase in Tokyo.
 
@@ -410,7 +415,7 @@ Vercel runs the app. Supabase stores the data and handles login. Put the Vercel 
 | Server | Next.js App Router on Vercel Pro | One app for pages and `/api/chat` |
 | Model | Claude via `@ai-sdk/anthropic` | Direct Anthropic calls from the Vercel route |
 | Agent loop | AI SDK `streamText` + tools | Claude can call tools across several steps |
-| Store | Supabase Postgres in Tokyo | Users, chats, partial and finished messages, extracts, and run logs |
+| Store | Supabase Postgres and Storage in Tokyo | Users, chats, partial and finished messages, extracts, run logs, and Playwright screenshots |
 | Durable runs | Vercel Workflows + `WorkflowAgent` | A run can survive a deploy, a crash, or a wait between steps |
 | Browser jobs | Vercel Sandbox | Playwright needs a real browser. A normal Vercel function is a poor fit |
 | Schedule | Supabase Cron | Starts the daily extract. Sandbox or a workflow runs the long work |
@@ -458,13 +463,13 @@ npm install -D typescript @types/node @types/react @types/react-dom
 
 Later, for durable agent runs: `workflow @ai-sdk/workflow`.
 
-Later, for browser extraction: `@vercel/sandbox` and `playwright`.
+Later, for browser extraction: `@vercel/sandbox` and `playwright` 1.59 or later.
 
 Scaffold the chat UI with `npx assistant-ui@latest init`.
 
 ### Data
 
-Use the same Supabase tables as option A: `chats`, `messages`, and `job_runs`.
+Use the same Supabase tables and Storage bucket as option A: `chats`, `messages`, `job_runs`, and private Playwright screenshots.
 
 Save the partial assistant message in `messages` as the turn runs. Update that same row every 30 seconds, when a tool call finishes, and when the turn ends. On reload, load those saved messages. If the chat status is still `running`, show the last saved reply and a note that this view is not streaming. The operator refreshes later to see newer saved text.
 
@@ -482,6 +487,7 @@ The browser signs in and out with Supabase Auth. Chat routes check the Supabase 
 | `POST` | `/api/chat` | Accept the prompt, start Claude, stream the reply, and save partial text to Supabase |
 | `POST` | `/api/chat/stop` | Cancel the active run for a thread |
 | `POST` | `/api/jobs/daily-inventory` | Accept the cron call, start the Task 1 run, return at once |
+| `GET` | `/api/jobs/:id/view` | Return the current URL and latest Playwright screenshot saved for that run |
 
 `POST /api/chat` starts `streamText` and returns the UI message stream. `after()` keeps the function alive after the browser disconnects, so the run can finish and keep saving to Supabase.
 
@@ -509,8 +515,9 @@ Task 1 is the daily OMS 箱库存 pull and 领星 update.
 3. Vercel checks `CRON_SECRET`, starts a Sandbox session or a Workflow, and returns at once.
 4. Supabase disconnects after that short call. The job keeps running on Vercel.
 5. If a site has no stable API, the Sandbox job uses the Playwright path.
-6. The job writes progress to Supabase every 30 seconds, and saves the result or the error in `job_runs` when it finishes.
-7. If the run fails, notify the operator and stop.
+6. If Playwright is running, Sandbox saves a screenshot and the current URL to Supabase after each action.
+7. The job writes progress to Supabase every 30 seconds, and saves the result or the error in `job_runs` when it finishes.
+8. If the run fails, keep the failure screenshot, notify the operator, and stop.
 
 `pg_net` times out quickly. The docs default is 2 seconds, and newer `pg_net` defaults to 5 seconds unless `timeout_milliseconds` is raised. The Vercel route must answer before that timeout. If the route waited for the whole extract, `pg_net` would drop the call and the cron side would treat it as failed.
 
@@ -598,7 +605,7 @@ The shared session store keeps cookies, local storage, the current URL, and the 
 
 ### Default execution strategy
 
-The default is to run the fast Playwright path, even though it is less resilient than an agentic browse. If a Playwright run errors, do not hand off to the agentic browser. Notify the user that an error occurred, then stop. The user decides what to do next.
+The default is to run the fast Playwright path, even though it is less resilient than an agentic browse. If a Playwright run errors, do not hand off to the agentic browser. Notify the user that an error occurred, then stop. The user decides what to do next. While that Playwright run is going, the Next.js app can show the current page, as described in Playwright viewing.
 
 ### Codegen and self-healing
 
@@ -619,3 +626,46 @@ Over time this can move the suite toward self-healing tests, but only after the 
 - Credentials stay in a private secret store. They are not written into generated scripts or into this public repository.
 - An agentic run may read pages and extract values. It does not change costs, bind shops, or submit business updates unless a later task explicitly requires that.
 - A script is not promoted until the extracted fields match the target schema.
+
+## Architecture: Playwright viewing
+
+### Purpose
+
+The Next.js app can show what a Playwright run is doing. Headless Chromium still renders the page, so the operator can watch that page even though no desktop window is open on the server.
+
+This first version covers Playwright only. Viewing an agentic browser run can come later.
+
+### What the operator sees
+
+A side panel next to the chat, or on the job page, shows:
+
+- The current page URL
+- The latest screenshot of that page
+- The run status: running, finished, or failed
+
+The panel is watch-only. It does not send clicks or typing back into the Playwright page.
+
+### Capture
+
+After each Playwright action, save a JPEG screenshot and the current URL. Write the image to the private Supabase Storage bucket, and update `job_runs.current_url` and `job_runs.latest_screenshot_path`.
+
+If the run fails, keep the screenshot from the failed step. That image is the first thing the operator should see with the error.
+
+Playwright 1.59 or later can also record a trace or a video for a later replay. Keep that as an optional debug artifact. The operator panel itself uses the saved screenshots.
+
+### Live view while the tab stays open
+
+Option A: Fly runs Playwright on the same machine as the Next.js app. While the operator's tab stays open, Fly can stream live frames with `page.screencast.start({ onFrame })` through `GET /api/jobs/:id/screencast`. The panel draws those JPEG frames as they arrive.
+
+Option B: Playwright runs in Vercel Sandbox, not in the Next.js function. Sandbox writes a screenshot to Supabase after each action. While a chat turn is still streaming, the tool progress can include the latest screenshot URL. After a reload, or for a cron job with no chat stream, the page shows the last saved screenshot and the current URL. The operator refreshes later. There is no polling. A live frame stream out of Sandbox can come later if step screenshots are not enough.
+
+### Reload and finished runs
+
+On reload, load `GET /api/jobs/:id/view` and show the last saved screenshot and URL. If the run has finished, that last image stays available with the run result. The operator does not need the original browser session to review what the page looked like.
+
+### Access
+
+- Only the signed-in operator who owns the run can open its screenshots.
+- Screenshots can contain shop data and a logged-in page. Keep the Storage bucket private.
+- Do not write screenshots, session cookies, or live-view links into this public repository.
+- A live screencast URL is a credential for that run. Serve it only through the signed-in app.
