@@ -220,7 +220,11 @@ The Anthropic key stays on Fly. The browser never calls Claude.
 - Complicated tasks are the same chat turn, with tools and a step limit.
 - Postgres only stores threads. It is not a custom event bus.
 
-Tradeoff: if the tab closes mid-run, v1 stops that run. Saved messages remain. Resume-after-reload can be added later with AI SDK resumable streams. That needs Redis and more routes, so it stays out of v1.
+Closing the tab does not stop the run. The Claude call lives on the Fly machine, not in the browser. The browser only watches the stream. If the tab closes, Fly keeps going, saves progress to Postgres, and the finished reply is there on reload.
+
+Do not pass the browser request abort signal into `streamText`. A disconnect is not a cancel. Only the Stop button cancels the run.
+
+If the Fly machine itself restarts mid-run, that in-memory run stops. Saved messages up to the last write remain.
 
 ### Runtime
 
@@ -249,10 +253,10 @@ Scaffold the chat UI with `npx assistant-ui@latest init`.
 
 | Table | Holds |
 | --- | --- |
-| `chats` | id, title, created_at, updated_at |
+| `chats` | id, title, status (`idle`, `running`, `error`), created_at, updated_at |
 | `messages` | chat_id, AI SDK `UIMessage` JSON, created_at |
 
-Save the full message list after each finished turn, including tool parts. On reload, load those messages into assistant-ui.
+Save messages as the turn runs, including partial text and tool parts. On reload, load those messages into assistant-ui. If the run is still going, the UI polls `GET /api/chats/:id` until the turn finishes.
 
 ### Endpoints
 
@@ -265,20 +269,23 @@ Auth is a server session cookie. Unauthenticated calls return 401.
 | `GET` | `/api/chats` | List threads |
 | `POST` | `/api/chats` | Create a thread |
 | `GET` | `/api/chats/:id` | Load saved messages |
-| `POST` | `/api/chat` | Accept the prompt, run Claude, stream the reply |
+| `POST` | `/api/chat` | Accept the prompt, start the Claude run on Fly, stream the reply |
+| `POST` | `/api/chat/stop` | Cancel the active run for a thread |
 
-`POST /api/chat` is the AI SDK chat route. It receives the thread id and messages, calls `streamText`, and returns `toUIMessageStreamResponse()`.
+`POST /api/chat` is the AI SDK chat route. It receives the thread id and messages, starts `streamText` on the server, and returns `toUIMessageStreamResponse()`. The run is owned by Fly. Closing the browser stream does not abort it.
 
 ### Data flow
 
 1. Operator signs in and opens a thread.
 2. UI loads saved messages from `GET /api/chats/:id`.
 3. Operator sends a prompt. assistant-ui posts to `/api/chat` on Fly.
-4. Fly loads the thread, calls Claude with the tool set, and streams UI message parts back.
+4. Fly loads the thread, starts Claude with the tool set, and streams UI message parts back.
 5. assistant-ui renders text as it arrives, and renders tool calls as they run.
 6. If Claude calls a tool, Fly runs it and continues the same turn until Claude stops or hits the step limit.
-7. When the turn ends, Fly saves the messages.
-8. Stop aborts the current stream. An error sets chat status to `error` and the UI shows a retry.
+7. Fly writes progress to Postgres while the turn runs.
+8. If the tab closes, Fly keeps the run going and finishes the save.
+9. On reload, the UI loads the saved thread. If the run is still active, it polls until the reply is complete.
+10. Stop calls `/api/chat/stop` and aborts the Fly run. An error sets chat status to `error` and the UI shows a retry.
 
 ### Tools for complicated tasks
 
@@ -299,7 +306,7 @@ Local:
 3. Run Postgres locally. Set `DATABASE_URL`.
 4. Set `ANTHROPIC_API_KEY` and `OPERATOR_PASSWORD` in `.env.local`. Do not commit that file.
 5. Apply the Drizzle schema.
-6. Run `npm run dev`. Send a short chat, then a tool-using task.
+6. Run `npm run dev`. Send a short chat, then a tool-using task. Close the tab mid-run and confirm the reply is saved after reload.
 
 Fly:
 
@@ -309,7 +316,7 @@ Fly:
 4. Set secrets: `fly secrets set ANTHROPIC_API_KEY=… OPERATOR_PASSWORD=… SESSION_SECRET=…`
 5. In `fly.toml`, set `primary_region = "nrt"` and raise `[http_service.http_options] idle_timeout`.
 6. `fly deploy`.
-7. Open the `*.fly.dev` URL and confirm a streamed chat and a multi-step tool task both work.
+7. Open the `*.fly.dev` URL and confirm a streamed chat and a multi-step tool task both work. Close the tab during a long run and confirm Fly finishes and saves the reply.
 
 `fly.toml` sketch:
 
@@ -330,7 +337,7 @@ primary_region = "nrt"
 - This public repository stores none of those values.
 - The first version is single-operator. No public signup.
 - Claude usage is billed by Anthropic, separate from Fly.
-- v1 does not keep a run alive after the browser disconnects.
+- A closed tab does not cancel a run. A Fly machine restart does.
 
 ## Architecture: Playwright codegen agent
 
