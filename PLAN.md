@@ -225,6 +225,10 @@ The runtime is a two-layer cascade that shares one session store.
 
 The shared session store keeps cookies, local storage, the current URL, and the last successful page state. The fast path and the fallback both read and write that store, so a fallback run does not log in again unless the session has expired.
 
+### Default execution strategy
+
+The default is to run the fast Playwright path, even though it is less resilient than an agentic browse. On any error during a Playwright run, no manual intervention or full agentic re-browse is required. The request then trailed off: "we don't need to actually..." That sentence is incomplete and still needs to be finished.
+
 ### Codegen and self-healing
 
 When an agentic fallback succeeds, the codegen agent records:
