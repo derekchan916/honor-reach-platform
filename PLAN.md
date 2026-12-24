@@ -220,18 +220,18 @@ The agent uses this schema to decide what to search for on the page, what counts
 
 The runtime is a two-layer cascade that shares one session store.
 
-1. Fast path: run the current Playwright script for a known flow. This is the normal daily path for a stable page such as 蓝鲸BI 利润分析.
-2. Agentic fallback: if the script fails, hand the same logged-in session to an agentic browser runner, either browser-use or computer-use. That runner re-derives selectors, navigation, and field locations from the live page and the target schema.
+1. Fast path: run the current Playwright script for a known flow. This is the default daily path for a stable page such as 蓝鲸BI 利润分析.
+2. Agentic path: an agentic browser runner, either browser-use or computer-use, can re-derive selectors, navigation, and field locations from the live page and the target schema. This path runs only when the user chooses it. A Playwright error does not start it automatically.
 
-The shared session store keeps cookies, local storage, the current URL, and the last successful page state. The fast path and the fallback both read and write that store, so a fallback run does not log in again unless the session has expired.
+The shared session store keeps cookies, local storage, the current URL, and the last successful page state. The fast path and the agentic path both read and write that store, so a later agentic run does not log in again unless the session has expired.
 
 ### Default execution strategy
 
-The default is to run the fast Playwright path, even though it is less resilient than an agentic browse. On any error during a Playwright run, no manual intervention or full agentic re-browse is required. The request then trailed off: "we don't need to actually..." That sentence is incomplete and still needs to be finished.
+The default is to run the fast Playwright path, even though it is less resilient than an agentic browse. If a Playwright run errors, do not hand off to the agentic browser. Notify the user that an error occurred, then stop. The user decides what to do next.
 
 ### Codegen and self-healing
 
-When an agentic fallback succeeds, the codegen agent records:
+When an agentic run succeeds, the codegen agent records:
 
 - The selectors and navigation steps that worked
 - The extracted values, checked against the target schema
@@ -239,12 +239,12 @@ When an agentic fallback succeeds, the codegen agent records:
 
 It then emits or updates a Playwright script for that flow.
 
-When a Playwright run fails, the agent accepts the error trace: missing selector, timeout, unexpected page, empty table, or schema mismatch. It patches the existing script from that trace and from the latest successful agentic run. It does not rewrite the whole script unless the flow itself has changed.
+When a Playwright run fails, the agent keeps the error trace: missing selector, timeout, unexpected page, empty table, or schema mismatch. It notifies the user and stops. If the user later asks for a repair, the agent can patch the existing script from that trace and from a successful agentic run. It does not rewrite the whole script unless the flow itself has changed.
 
-Over time this moves the suite toward self-healing tests: known flows stay on the fast Playwright path, breakages fall back to the agentic browser, and successful recoveries become the next script patch.
+Over time this can move the suite toward self-healing tests, but only after the user decides to recover or repair a failed run.
 
 ### Boundaries
 
 - Credentials stay in a private secret store. They are not written into generated scripts or into this public repository.
-- A fallback run may read pages and extract values. It does not change costs, bind shops, or submit business updates unless a later task explicitly requires that.
+- An agentic run may read pages and extract values. It does not change costs, bind shops, or submit business updates unless a later task explicitly requires that.
 - A script is not promoted until the extracted fields match the target schema.
